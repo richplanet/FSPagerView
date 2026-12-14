@@ -92,14 +92,14 @@ private class ScrollViewTimingDelegate: NSObject {
     /// Duration of an scroll animation.
     var duration: CFTimeInterval = 0.0
 
-    /// States whether the animation has started.
-    var animationStarted: Bool = false
-
-    /// Time at the begining of an animation.
+    /// 애니메이션 시작 시각. 0이면 아직 첫 프레임을 받지 못한 상태다.
     var beginTime: CFTimeInterval = 0.0
 
     /// The content offset at the begining of an animation.
     var beginContentOffset: CGPoint = .zero
+
+    /// 애니메이션이 끝났을 때의 목표 contentOffset (절대값).
+    var targetContentOffset: CGPoint = .zero
 
     /// The delta between the contentOffset at the start of the animation and
     /// the contentOffset at the end of the animation.
@@ -116,29 +116,50 @@ private class ScrollViewTimingDelegate: NSObject {
     }
 
     func setContentOffset(_ contentOffset: CGPoint, withTimingFunction timingFunction: CAMediaTimingFunction, duration: CFTimeInterval) {
-        
-        guard let scrollView = self.scrollView else { return }
-        
+
+        guard self.scrollView != nil else { return }
+
         self.duration = duration
         self.timingFunction = timingFunction
-        
-        self.deltaContentOffset = CGPointMinus(p: contentOffset, q: scrollView.contentOffset)
-        
+        self.targetContentOffset = contentOffset
+
+        // 현재 위치에서 다시 시작한다. 시작 오프셋/시각은 다음 프레임에서 잡으므로,
+        // 이미 진행 중인 애니메이션의 목표를 바꿔도 위치가 어긋나지 않는다.
+        self.beginTime = 0.0
+
         if self.displayLink == nil {
-            self.displayLink = CADisplayLink(target: self, selector: #selector(updateContentOffset(_:)))
-            self.displayLink?.preferredFramesPerSecond = 60
-            self.displayLink?.add(to: .current, forMode: .common)
-        } else {
-            self.displayLink?.isPaused = false
+            // CADisplayLink는 target을 강하게 잡으므로, 애니메이션이 끝나면 반드시 invalidate해서
+            // 순환 참조를 끊는다 (`invalidateDisplayLink` 참고).
+            let displayLink = CADisplayLink(target: self, selector: #selector(updateContentOffset(_:)))
+            displayLink.preferredFramesPerSecond = 60
+            displayLink.add(to: .main, forMode: .common)
+            self.displayLink = displayLink
         }
     }
 
+    /// 진행 중인 애니메이션을 즉시 멈추고 contentOffset은 현재 위치에 그대로 둔다.
+    /// delegate에는 알리지 않는다.
+    func cancelAnimation() {
+        self.invalidateDisplayLink()
+    }
+
+    private func invalidateDisplayLink() {
+        self.displayLink?.invalidate()
+        self.displayLink = nil
+        self.beginTime = 0.0
+    }
+
     @objc private func updateContentOffset(_ displayLink: CADisplayLink) {
-        guard let timingFunction = self.timingFunction else { return }
-        
+        guard let timingFunction = self.timingFunction, let scrollView = self.scrollView else {
+            // 스크롤뷰가 이미 해제되었으므로 더 이상 애니메이션할 대상이 없다.
+            self.invalidateDisplayLink()
+            return
+        }
+
         if self.beginTime == 0.0 {
             self.beginTime = displayLink.timestamp
-            self.beginContentOffset = self.scrollView?.contentOffset ?? .zero
+            self.beginContentOffset = scrollView.contentOffset
+            self.deltaContentOffset = CGPointMinus(p: self.targetContentOffset, q: self.beginContentOffset)
         } else {
             let deltaTime = displayLink.timestamp - self.beginTime
             
@@ -165,12 +186,11 @@ private class ScrollViewTimingDelegate: NSObject {
     }
 
     private func stopAnimation() {
-        self.displayLink?.isPaused = true
-        self.beginTime = 0.0
-        
+        self.invalidateDisplayLink()
+
         guard let scrollView = self.scrollView else { return }
-        
-        scrollView.contentOffset = CGPointAdd(p: self.beginContentOffset, q: self.deltaContentOffset)
+
+        scrollView.contentOffset = self.targetContentOffset
         
         if let delegate = scrollView.delegate, delegate.responds(to: #selector(UIScrollViewDelegate.scrollViewDidEndScrollingAnimation(_:))) {
             // inform delegate about end of animation
@@ -224,5 +244,11 @@ extension UIScrollView {
             self.scrollViewTimingDelegate = timingDelegate
         }
         self.scrollViewTimingDelegate?.setContentOffset(contentOffset, withTimingFunction: timingFunction, duration: duration)
+    }
+
+    /// 진행 중인 `setContentOffset(_:withTimingFunction:)` 애니메이션이 있으면 취소한다.
+    /// contentOffset은 현재 위치에 그대로 두고, delegate에는 알리지 않는다.
+    func cancelContentOffsetAnimation() {
+        self.scrollViewTimingDelegate?.cancelAnimation()
     }
 }

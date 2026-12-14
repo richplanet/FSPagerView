@@ -395,6 +395,7 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
     }
     
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        self.collectionViewLayout.didScroll()
         if !self.isPossiblyRotating && self.numberOfItems > 0 {
             // In case someone is using KVO
             let currentIndex = lround(Double(self.scrollOffset)) % self.numberOfItems
@@ -409,6 +410,9 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
     }
     
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // 사용자가 직접 드래그하기 시작하면 커스텀 애니메이션을 멈춘다 (드래그 중인 오프셋을 덮어쓰지 않도록).
+        self.collectionView.cancelContentOffsetAnimation()
+        self.collectionViewLayout.didFinishScrollAnimation()
         if let function = self.delegate?.pagerViewWillBeginDragging(_:) {
             function(self)
         }
@@ -435,6 +439,7 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
     }
     
     public func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        self.collectionViewLayout.didFinishScrollAnimation()
         if let function = self.delegate?.pagerViewDidEndScrollAnimation {
             function(self)
         }
@@ -528,13 +533,7 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
             return self.numberOfSections > 1 ? self.nearbyIndexPath(for: index) : IndexPath(item: index, section: 0)
         }()
         let contentOffset = self.collectionViewLayout.contentOffset(for: indexPath)
-        if let duration = self.animationDuration {
-            self.collectionView.setContentOffset(contentOffset,
-                                                 withTimingFunction: CAMediaTimingFunction(name: .linear),
-                                                 duration: duration)
-        } else {
-            self.collectionView.setContentOffset(contentOffset, animated: true)
-        }
+        self.animateScroll(to: contentOffset)
     }
     
     /// Returns the index of the specified cell.
@@ -557,6 +556,18 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
     open func cellForItem(at index: Int) -> FSPagerViewCell? {
         let indexPath = self.nearbyIndexPath(for: index)
         return self.collectionView.cellForItem(at: indexPath) as? FSPagerViewCell
+    }
+    
+    /// 레이아웃이 오프셋을 보정한 직후 currentIndex를 맞춘다.
+    /// 회전 애니메이션 중에는 scrollViewDidScroll이 currentIndex를 갱신하지 않으므로, 보정 후 한 번 직접 갱신한다.
+    internal func syncCurrentIndex() {
+        guard self.numberOfItems > 0, self.collectionViewLayout.itemSpacing > 0 else {
+            return
+        }
+        let currentIndex = lround(Double(self.scrollOffset)) % self.numberOfItems
+        if currentIndex != self.currentIndex {
+            self.currentIndex = currentIndex
+        }
     }
     
     // MARK: - Private functions
@@ -600,15 +611,24 @@ open class FSPagerView: UIView,UICollectionViewDataSource,UICollectionViewDelega
             let item = (indexPath.item+1) % self.numberOfItems
             return self.collectionViewLayout.contentOffset(for: IndexPath(item: item, section: section))
         }()
+        self.animateScroll(to: contentOffset)
+    }
+
+    /// 해당 contentOffset으로 애니메이션 이동한다. `animationDuration`이 설정되어 있으면 그 시간을 사용한다.
+    fileprivate func animateScroll(to contentOffset: CGPoint) {
+        // 애니메이션 도중 회전 등으로 간격이 바뀌어도 같은 항목에 안착하도록 목표를 항목 단위로 기억시킨다.
+        self.collectionViewLayout.willAnimateScroll(to: contentOffset, duration: self.animationDuration ?? 0)
         if let duration = self.animationDuration {
             self.collectionView.setContentOffset(contentOffset,
                                                  withTimingFunction: CAMediaTimingFunction(name: .linear),
                                                  duration: duration)
         } else {
+            // 진행 중인 커스텀 애니메이션이 시스템 애니메이션과 충돌하지 않도록 먼저 취소한다.
+            self.collectionView.cancelContentOffsetAnimation()
             self.collectionView.setContentOffset(contentOffset, animated: true)
         }
     }
-    
+
     fileprivate func cancelTimer() {
         guard self.timer != nil else {
             return

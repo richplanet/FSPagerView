@@ -29,23 +29,27 @@ class FSPagerViewLayout: UICollectionViewLayout {
     fileprivate var numberOfItems = 0
     fileprivate var actualInteritemSpacing: CGFloat = 0
     fileprivate var actualItemSize: CGSize = .zero
+    /// 항목 단위의 스크롤 위치 (contentOffset ÷ itemSpacing, 섹션 포함. 소수 가능).
+    /// 크기가 바뀌는 도중에는 UIKit이 오프셋을 여러 번 바꾸므로 오프셋을 직접 믿지 않고,
+    /// 안정된 상태에서 기록해 둔 이 값에 새 itemSpacing을 곱해 오프셋을 복원한다.
+    fileprivate var scrollPosition: CGFloat?
+    /// itemSpacing 변화에 맞춰 환산한 contentOffset. 크기 변경 직후 같은 런루프 동안에만 유효하며,
+    /// 그 사이 UIKit이 오프셋을 다시 바꾸면 이 값으로 되돌린다.
+    fileprivate var preservedContentOffset: CGPoint?
+    fileprivate var preservedToken = 0
+    /// 진행 중인 프로그래밍 방식 스크롤(자동 슬라이드, scrollToItem)의 목표 위치 (항목 단위).
+    /// 목표를 절대 오프셋이 아닌 항목 단위로 들고 있어야, 애니메이션 도중 itemSpacing이 바뀌어도 같은 항목에 안착시킬 수 있다.
+    fileprivate var pendingTargetPosition: CGFloat?
+    fileprivate var pendingTargetDeadline: CFTimeInterval = 0
     
     override init() {
         super.init()
-        self.commonInit()
     }
-    
+
     required public init?(coder aDecoder: NSCoder) {
         super.init(coder: aDecoder)
-        self.commonInit()
     }
-    
-    deinit {
-        #if !os(tvOS)
-        NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
-        #endif
-    }
-    
+
     override open func prepare() {
         guard let collectionView = self.collectionView, let pagerView = self.pagerView else {
             return
@@ -54,8 +58,14 @@ class FSPagerViewLayout: UICollectionViewLayout {
             return
         }
         self.needsReprepare = false
-        
+
         self.collectionViewSize = collectionView.frame.size
+
+        // 값을 다시 계산하기 전의 상태를 기억해 둔다 (스크롤 위치를 보존하기 위함).
+        let oldItemSpacing = self.itemSpacing
+        let oldNumberOfSections = self.numberOfSections
+        let oldNumberOfItems = self.numberOfItems
+        let oldScrollDirection = self.scrollDirection
 
         // Calculate basic parameters/variables
         self.numberOfSections = pagerView.numberOfSections(in: collectionView)
@@ -96,7 +106,54 @@ class FSPagerViewLayout: UICollectionViewLayout {
                     return contentSize
             }
         }()
-        self.adjustCollectionViewBounds()
+
+        // 항목의 contentOffset은 항상 `n * itemSpacing`이다 (n은 섹션을 포함한 항목 순번).
+        // 따라서 회전 등으로 페이저 크기가 바뀌어 itemSpacing이 달라지면, 기록해 둔 항목 단위 위치에
+        // 새 itemSpacing을 곱해서 같은 index가 같은 위치에 오도록 보존한다 (스와이프 도중이라도 동일).
+        // 이전 레이아웃이 있고 데이터 구성(항목 수, 섹션 수, 스크롤 방향)이 그대로면 현재 위치를 유지한다.
+        // 그렇지 않은 경우(첫 레이아웃, reloadData로 개수 변경, isInfinite 변경 등)에만 위치를 새로 정한다.
+        var position: CGFloat?
+        var needsReposition = true
+        if oldItemSpacing > 0
+            && self.itemSpacing > 0
+            && oldScrollDirection == self.scrollDirection
+            && oldNumberOfSections == self.numberOfSections
+            && oldNumberOfItems == self.numberOfItems {
+            needsReposition = false
+            if self.itemSpacing != oldItemSpacing {
+                let offset = self.scrollDirection == .horizontal ? collectionView.contentOffset.x : collectionView.contentOffset.y
+                position = self.scrollPosition ?? offset / oldItemSpacing
+                // 슬라이드 같은 스크롤 애니메이션이 진행 중이었다면, 그 목표 위치로 이어서 안착시킨다.
+                if let target = self.pendingTargetPosition, CACurrentMediaTime() < self.pendingTargetDeadline {
+                    position = target
+                }
+                // 무한 스크롤에서 위치가 가운데 섹션 근처가 아니면 보존하지 않고 가운데 섹션으로 되돌린다
+                // (한쪽 끝에 붙어서 반대쪽만 끝이 생기는 것을 막는다).
+                if pagerView.isInfinite, self.numberOfItems > 0, self.numberOfSections > 1 {
+                    let section = Int(position!) / self.numberOfItems
+                    if section < self.numberOfSections/4 || section > self.numberOfSections*3/4 {
+                        position = nil
+                        needsReposition = true
+                    }
+                }
+            }
+            // 간격이 같으면(프레임 크기만 바뀐 경우 등) 오프셋은 `n * itemSpacing` 그대로 맞으므로 건드리지 않는다.
+            // 가운데 섹션으로 되돌리면 같은 항목이 다른 IndexPath의 셀로 바뀌어 셀이 새로 만들어진 것처럼 깜빡인다.
+        }
+        if self.itemSpacing != oldItemSpacing {
+            self.pendingTargetPosition = nil
+        }
+        if let position = position {
+            self.rescaleContentOffset(toPosition: position)
+        } else if needsReposition {
+            self.preservedContentOffset = nil
+            if self.itemSpacing != oldItemSpacing {
+                // 간격이 바뀐 채 가운데로 되돌리는 경우에도 옛 간격 기준의 진행 중 애니메이션은 멈춘다.
+                self.stopProgrammaticScroll()
+            }
+            self.adjustCollectionViewBounds()
+            self.recordScrollPosition()
+        }
     }
     
     override open var collectionViewContentSize: CGSize {
@@ -146,6 +203,12 @@ class FSPagerViewLayout: UICollectionViewLayout {
         attributes.center = center
         attributes.size = self.actualItemSize
         return attributes
+    }
+    
+    /// 레이아웃 갱신(크기 변경 등) 중 UIKit이 보존할 contentOffset을 물어보는 지점.
+    /// itemSpacing 변화에 맞춰 환산해 둔 오프셋이 있으면 그 값을 돌려준다.
+    override open func targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint) -> CGPoint {
+        return self.preservedContentOffset ?? proposedContentOffset
     }
     
     override open func targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint, withScrollingVelocity velocity: CGPoint) -> CGPoint {
@@ -245,20 +308,89 @@ class FSPagerViewLayout: UICollectionViewLayout {
         return frame
     }
     
-    // MARK:- Notification
-    @objc
-    fileprivate func didReceiveNotification(notification: Notification) {
-        if self.pagerView?.itemSize == .zero {
-            self.adjustCollectionViewBounds()
+    /// 프로그래밍 방식 스크롤 애니메이션을 시작하기 직전에 호출된다. 목표를 항목 단위 위치로 기억해 둔다.
+    internal func willAnimateScroll(to contentOffset: CGPoint, duration: TimeInterval) {
+        guard self.itemSpacing > 0 else {
+            return
         }
+        let offset = self.scrollDirection == .horizontal ? contentOffset.x : contentOffset.y
+        self.pendingTargetPosition = offset / self.itemSpacing
+        self.pendingTargetDeadline = CACurrentMediaTime() + max(duration, 0.5) + 0.5
+    }
+    
+    /// 스크롤 애니메이션이 끝났거나 사용자가 끼어들어서 더 이상 이어갈 목표가 없을 때 호출된다.
+    internal func didFinishScrollAnimation() {
+        self.pendingTargetPosition = nil
+    }
+    
+    /// 스크롤될 때마다 호출된다. 안정된 상태의 스크롤 위치를 기록하고,
+    /// 크기 변경 직후 UIKit이 오프셋을 다시 바꿨다면 환산해 둔 값으로 되돌린다.
+    internal func didScroll() {
+        guard let collectionView = self.collectionView else {
+            return
+        }
+        if let preserved = self.preservedContentOffset {
+            if collectionView.contentOffset != preserved {
+                collectionView.contentOffset = preserved
+            }
+            return
+        }
+        self.recordScrollPosition()
     }
     
     // MARK:- Private functions
+
+    /// 레이아웃이 현재 크기와 맞는 안정된 상태일 때만 항목 단위 스크롤 위치를 기록한다.
+    /// (크기가 바뀌는 중에는 itemSpacing이 이전 값이라 계산이 틀리므로 건너뛴다.)
+    fileprivate func recordScrollPosition() {
+        guard let collectionView = self.collectionView,
+            self.itemSpacing > 0,
+            !self.needsReprepare,
+            collectionView.frame.size == self.collectionViewSize else {
+            return
+        }
+        let offset = self.scrollDirection == .horizontal ? collectionView.contentOffset.x : collectionView.contentOffset.y
+        self.scrollPosition = offset / self.itemSpacing
+    }
     
-    fileprivate func commonInit() {
-        #if !os(tvOS)
-            NotificationCenter.default.addObserver(self, selector: #selector(didReceiveNotification(notification:)), name: UIDevice.orientationDidChangeNotification, object: nil)
-        #endif
+    /// 항목 단위 위치에 새 itemSpacing을 곱해서, 스크롤 방향 축의 contentOffset을 애니메이션 없이 설정한다.
+    fileprivate func rescaleContentOffset(toPosition position: CGFloat) {
+        guard let collectionView = self.collectionView else {
+            return
+        }
+        var contentOffset = collectionView.contentOffset
+        switch self.scrollDirection {
+        case .horizontal:
+            contentOffset.x = position * self.itemSpacing
+        case .vertical:
+            contentOffset.y = position * self.itemSpacing
+        }
+        // UIKit은 크기를 바꾸는 도중 오프셋을 다시 계산하며 값을 덮어쓰므로,
+        // 같은 런루프 동안은 didScroll()과 targetContentOffset 훅에서 이 값으로 되돌린다.
+        self.scrollPosition = position
+        self.preservedContentOffset = contentOffset
+        self.preservedToken += 1
+        let token = self.preservedToken
+        DispatchQueue.main.async { [weak self] in
+            if let self = self, self.preservedToken == token {
+                self.preservedContentOffset = nil
+            }
+        }
+        // 진행 중인 애니메이션은 옛 간격 기준의 목표 오프셋으로 계속 이동하려 하므로 멈추고, 복원한 오프셋을 설정한다.
+        self.stopProgrammaticScroll()
+        // 애니메이션 없이 설정하지 않는다: 회전 애니메이션 중에는 오프셋(bounds.origin)도 셀 위치와 같은 애니메이션을 타야
+        // 셀이 사라졌다 다시 생기지 않고 자연스럽게 늘어난다.
+        collectionView.setContentOffset(contentOffset, animated: false)
+        self.pagerView?.syncCurrentIndex()
+    }
+    
+    /// 진행 중인 프로그래밍 방식 스크롤 애니메이션(시스템/커스텀)을 현재 위치에서 멈춘다.
+    fileprivate func stopProgrammaticScroll() {
+        guard let collectionView = self.collectionView else {
+            return
+        }
+        collectionView.cancelContentOffsetAnimation()
+        collectionView.setContentOffset(collectionView.contentOffset, animated: false)
     }
     
     fileprivate func adjustCollectionViewBounds() {
